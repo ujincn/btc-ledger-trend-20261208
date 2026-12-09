@@ -21,6 +21,7 @@ EXIT_NUM, EXIT_DEN = 1, 40      # exit whole position when return < -1/40 (= -2.
 CAP_PCT = 80          # max share of equity committed to the one target asset
 COOLDOWN = 24         # steps to wait after an exit before scanning again
 RESCAN_EVERY = 4      # scan for a (new) target every this many steps
+CONFIRM = 48          # the target must also be above its close CONFIRM steps ago
 FALLBACK_AT = 48      # step after which a trendless window gets one token trade
 BUY_PCT = 20          # each buy takes 20% of total holdings (the protocol minimum)
 SELL_PCT = 100        # an exit or rotation sells the whole position
@@ -101,6 +102,8 @@ class TrendFollower:
 
         # Scan: the strongest warm-step return above the threshold becomes the target;
         # a different, stronger asset rotates the position out of the old target.
+        # The target must also sit above its close CONFIRM steps ago — a longer-horizon
+        # confirmation that keeps bounce-fakes in falling markets out of the book.
         if self.step >= WARMUP and self.step > self.cooldown_until \
                 and self.step % RESCAN_EVERY == 0:
             best, best_gain = None, None
@@ -110,6 +113,9 @@ class TrendFollower:
                     gain = (cur - base) * ENTRY_DEN - ENTRY_NUM * base
                     if gain > 0 and (best_gain is None or gain > best_gain):
                         best, best_gain = a, gain
+            if best is not None and len(self.closes[best]) > CONFIRM:
+                if self.closes[best][-1] <= self.closes[best][-1 - CONFIRM]:
+                    best = None
             if best is not None and best != self.target:
                 if self.target is not None and self._alloc(self.target) > 0:
                     self.allocated[self.target] = 0

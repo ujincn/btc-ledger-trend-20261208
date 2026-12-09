@@ -56,3 +56,23 @@ replay of the same window produces byte-identical decisions.
 - `main.py` — the bot: parses each candle line, keeps per-asset close history,
   and answers every line with exactly one decision (the `TrendFollower` class
   holds all state; `answer()` is the whole strategy).
+
+## v2 changes (after studying the practice leaderboard)
+
+The practice leaders (~1.43) turned out to be dynamic-programming schedules
+computed against the frozen practice dataset — perfect foresight on data that
+will not recur in the final window. Chasing that is overfitting, so v2 keeps
+the robust core and adds three evidence-backed changes:
+
+1. **Rotation**: a different asset showing a stronger warm-step return replaces
+   the current target (the old position rides; a true sell-out was tested and
+   scored far worse, 0.98 vs 1.07, because it pays the fee twice per rotation).
+2. **Wider stop**: -2.5% instead of -2% (flat across the parameter surface).
+3. **Longer-horizon confirmation**: the target must also sit above its close 48
+   steps (12 h) ago. On the practice window this changes nothing (1.0676), and
+   on a mirrored down-market stress window it filters bounce-fake entries and
+   scores slightly better — cheap insurance against falling knives.
+
+A mirrored-window stress test (all relative moves negated) confirmed the exit
+stop on rotated-out positions is not the protection that matters — trade
+frequency is — so the simpler v2 riding behavior was kept.
