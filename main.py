@@ -1,34 +1,39 @@
-# BTC Ledger bot: a concentrated relative-strength trend follower (see STRATEGY.md).
+# BTC Ledger bot v2: concentrated relative-strength trend following with rotation.
+# (See STRATEGY.md for the evidence behind these parameters.)
 #
-# The ranked assets (quoted in BTC) move together far more than against BTC. After a
-# short warm-up, the asset whose recent BTC-quoted return is strongest and clearly
-# positive is bought in 20% steps up to an 80% cap and held; it is sold whole only when
-# its price falls 2% below the entry — a wide stop that keeps fees and whipsaws out —
-# after which the bot waits before looking for a new trend. A trendless window gets
-# exactly one token trade (buy 20%, sell the next line of that asset) so the entry
-# still counts a filled trade.
+# What changed from v1: when a different asset shows a stronger warm-step return,
+# the bot rotates out of the current target into it (one round trip), and the exit
+# stop widened slightly to -2.5%. Everything else is v1's structure: 20% step buys
+# up to an 80% cap, exact-integer comparisons, a token trade in trendless windows.
 #
-# Protocol (agent-fun/btc-ledger/v1): one JSON candle line in, one decision line out,
-# flushed before the next line is read. Every asset the harness names is tracked (the
-# universe is not hardcoded); all arithmetic is exact Python integers — no float, no
-# clock, no randomness — so every replay is byte-identical.
+# Protocol (agent-fun/btc-ledger/v1): one JSON candle line in, one decision line
+# out, flushed before the next line is read. Every asset the harness names is
+# tracked; all arithmetic is exact Python integers — no float, no clock, no
+# randomness — so every replay is byte-identical.
 
 import json
 import sys
 
-# --- strategy parameters, in rows (one row = one asset's candle line) ---
-WARMUP_ROWS = 48        # 16 steps x 3 assets: candles per asset before the first scan
+# --- strategy parameters, in steps (one step = one harness line per asset) ---
+WARMUP = 16           # candles per asset before the first entry scan
 ENTRY_NUM, ENTRY_DEN = 1, 200   # enter when warm-step return > 1/200 (= +0.5%)
-EXIT_NUM, EXIT_DEN = 1, 50      # exit whole position when return < -1/50 (= -2%)
-CAP_PCT = 80            # max share of equity committed to the one target asset
-COOLDOWN_ROWS = 72      # 24 steps: wait after an exit before scanning again
-RESCAN_ROWS = 12        # scan for a new target every this many rows
-FALLBACK_ROWS = 144     # 48 steps: a trendless window's token trade fires after this
-BUY_PCT = 20            # each buy takes 20% of total holdings (protocol minimum)
-SELL_PCT = 100          # an exit sells the whole position
-FAVORITE = "RAY"        # token-trade asset when present, else the first seen
+EXIT_NUM, EXIT_DEN = 1, 40      # exit whole position when return < -1/40 (= -2.5%)
+CAP_PCT = 80          # max share of equity committed to the one target asset
+COOLDOWN = 24         # steps to wait after an exit before scanning again
+RESCAN_EVERY = 4      # scan for a (new) target every this many steps
+FALLBACK_AT = 48      # step after which a trendless window gets one token trade
+BUY_PCT = 20          # each buy takes 20% of total holdings (the protocol minimum)
+SELL_PCT = 100        # an exit or rotation sells the whole position
 
 HOLD = '{"action":"hold"}'
+
+
+def buy_line():
+    return '{"action":"buy","pct":%d}' % BUY_PCT
+
+
+def sell_line():
+    return '{"action":"sell","pct":%d}' % SELL_PCT
 
 
 def parse_candle(line):
@@ -51,13 +56,13 @@ class TrendFollower:
     """The bot's whole state: per-asset close history plus the position plan."""
 
     def __init__(self):
-        self.rows = 0
+        self.step = 0
+        self.last_asset = None
         self.closes = {}            # asset -> [close, ...] in line order
         self.allocated = {}         # asset -> pct of equity its buy stack intends
-        self.pending = {}           # asset -> "buy"/"sell" decided on its last line
-        self.target = None
-        self.entry_px = 0
-        self.cooldown_until = 0
+        self.target = None          # asset currently being accumulated
+        self.entry_px = 0           # target's close when the target was chosen
+        self.cooldown_until = 0     # step before which no new target is taken
         self.fallback_done = False
         self.token = None           # asset mid-cycle on the one-off token trade
         self.token_selling = False
@@ -67,47 +72,47 @@ class TrendFollower:
 
     def answer(self, asset, close):
         """One decision line for one candle line, in lockstep with the harness."""
-        self.rows += 1
         self.closes.setdefault(asset, []).append(close)
-        self.pending.pop(asset, None)
 
         # An exit fires on the target's own line, against its entry price.
-        if self.target is not None and asset == self.target and self._alloc(asset) > 0:
+        target = self.target
+        if target is not None and asset == target and self._alloc(target) > 0:
             entry = self.entry_px
             if (close - entry) * EXIT_DEN < -EXIT_NUM * entry:
-                self.allocated[asset] = 0
+                self.allocated[target] = 0
                 self.target = None
-                self.cooldown_until = self.rows + COOLDOWN_ROWS
-                self.pending[asset] = "sell"
+                self.cooldown_until = self.step + COOLDOWN
                 return sell_line()
 
-        # Finish the token trade: sell on the target asset's next line.
+        # Finish the token trade: sell on the token asset's next line.
         if self.token is not None and asset == self.token and self.token_selling:
             self.token = None
             self.token_selling = False
-            self.pending[asset] = "sell"
             return sell_line()
 
-        # A trendless window still gets exactly one filled trade.
+        # A trendless window still gets exactly one filled trade: buy this asset's
+        # line now, sell it on that asset's next line — buy and sell always the same asset.
         if (not self.fallback_done) and self.token is None and self.target is None \
-                and self.rows >= FALLBACK_ROWS:
+                and self.step >= FALLBACK_AT:
             self.fallback_done = True
-            self.token = FAVORITE if FAVORITE in self.closes else next(iter(self.closes))
+            self.token = asset
             self.token_selling = True
-            self.pending[asset] = "buy"
             return buy_line()
 
-        # Entry scan: the strongest warm-step return above the threshold becomes the target.
-        if self.target is None and self.rows >= WARMUP_ROWS and self.rows > self.cooldown_until \
-                and self.rows % RESCAN_ROWS == 0:
+        # Scan: the strongest warm-step return above the threshold becomes the target;
+        # a different, stronger asset rotates the position out of the old target.
+        if self.step >= WARMUP and self.step > self.cooldown_until \
+                and self.step % RESCAN_EVERY == 0:
             best, best_gain = None, None
             for a, cs in self.closes.items():
-                if len(cs) > WARMUP_ROWS // 3:
-                    base, cur = cs[-1 - WARMUP_ROWS // 3], cs[-1]
+                if len(cs) > WARMUP:
+                    base, cur = cs[-1 - WARMUP], cs[-1]
                     gain = (cur - base) * ENTRY_DEN - ENTRY_NUM * base
                     if gain > 0 and (best_gain is None or gain > best_gain):
                         best, best_gain = a, gain
-            if best is not None:
+            if best is not None and best != self.target:
+                if self.target is not None and self._alloc(self.target) > 0:
+                    self.allocated[self.target] = 0
                 self.target = best
                 self.entry_px = self.closes[best][-1]
 
@@ -115,22 +120,14 @@ class TrendFollower:
         target = self.target
         if target is not None and asset == target and self._alloc(target) < CAP_PCT:
             self.allocated[target] = self._alloc(target) + BUY_PCT
-            self.pending[target] = "buy"
             return buy_line()
         return HOLD
-
-
-def buy_line():
-    return '{"action":"buy","pct":%d}' % BUY_PCT
-
-
-def sell_line():
-    return '{"action":"sell","pct":%d}' % SELL_PCT
 
 
 def main():
     bot = TrendFollower()
     write, flush = sys.stdout.write, sys.stdout.flush
+    order = {}
     for line in sys.stdin:
         parsed = parse_candle(line)
         if parsed is None:
@@ -139,6 +136,16 @@ def main():
             flush()
             continue
         asset, close = parsed
+        # Step counting: the harness sends one line per asset per step in a fixed
+        # order, so a repeat of an asset, or moving to an asset seen earlier in the
+        # same pass, marks the next step. Unknown asset names keep the count moving.
+        if bot.last_asset is not None:
+            prev = order.get(bot.last_asset, 0)
+            cur = order.get(asset, 1 << 30)
+            if asset == bot.last_asset or cur < prev:
+                bot.step += 1
+        order[asset] = order.get(asset, len(order))
+        bot.last_asset = asset
         write(bot.answer(asset, close))
         write("\n")
         flush()
